@@ -9,17 +9,24 @@ import (
 	"program-launch-manager/internal/config"
 )
 
-const idCloseGrace = 106
+const (
+	idCloseGrace = 106
+	emSetSel     = 0x00B1
+)
 
 var (
-	windowColor = rgb(15, 21, 32)
-	cardColor   = rgb(23, 32, 48)
-	inputColor  = rgb(17, 25, 39)
-	textColor   = rgb(229, 237, 248)
-	mutedColor  = rgb(156, 175, 200)
-	accentColor = rgb(106, 174, 255)
-	aliveColor  = rgb(115, 232, 174)
-	errorColor  = rgb(255, 157, 167)
+	windowColor       = rgb(18, 26, 40)
+	cardColor         = rgb(27, 39, 56)
+	inputColor        = rgb(16, 27, 44)
+	textColor         = rgb(237, 242, 250)
+	mutedColor        = rgb(174, 192, 216)
+	accentColor       = rgb(141, 190, 255)
+	aliveColor        = rgb(137, 217, 179)
+	errorColor        = rgb(255, 177, 186)
+	scrollTrackColor  = rgb(23, 35, 53)
+	scrollThumbColor  = rgb(104, 132, 163)
+	disabledFillColor = rgb(32, 44, 62)
+	disabledEdgeColor = rgb(66, 82, 106)
 
 	procRoundRect   = gdi32.NewProc("RoundRect")
 	procSelectGDI   = gdi32.NewProc("SelectObject")
@@ -40,20 +47,61 @@ func columnsFor(width int32) rowColumns {
 }
 
 func parseCloseGrace(s string) (int, bool) {
-	value, err := strconv.Atoi(strings.TrimSpace(s))
-	return value, err == nil && value >= 0 && value <= config.MaxCloseGraceMS
+	s = strings.TrimSpace(s)
+	if tail, ok := strings.CutPrefix(s, "-"); ok {
+		s = tail
+	} else if tail, ok := strings.CutPrefix(s, "−"); ok {
+		s = tail
+	}
+	for _, digit := range s {
+		if digit < '0' || digit > '9' {
+			return 0, false
+		}
+	}
+	value, err := strconv.Atoi(s)
+	return value, err == nil && value <= config.MaxCloseGraceMS
 }
 
-func updateCloseGrace(hwnd uintptr) {
-	if app.graceInput == 0 {
+func updateCloseGraceDraft() {
+	if app.graceInput == 0 || app.graceRewriting {
 		return
 	}
+	raw := getText(app.graceInput)
+	switch value, ok := parseCloseGrace(raw); {
+	case raw == "":
+		// Allow clearing the edit box while replacing its value.
+		app.graceDraft, app.graceRejected = "", false
+	case ok:
+		app.graceDraft, app.graceRejected = strconv.Itoa(value), false
+	default:
+		app.graceRejected = true
+	}
+	if raw == app.graceDraft {
+		return
+	}
+	app.graceRewriting = true
+	defer func() { app.graceRewriting = false }()
+	setText(app.graceInput, app.graceDraft)
+	end := uintptr(len(app.graceDraft))
+	procSendMessage.Call(app.graceInput, emSetSel, end, end)
+}
+
+// Commit on focus loss or before using/saving the setting. A partly typed
+// value must not replace the last valid setting just before it turns invalid.
+func applyCloseGrace() bool {
 	grace, valid := parseCloseGrace(getText(app.graceInput))
-	if valid && grace != app.cfg.CloseGraceMS {
+	if !valid || app.graceRejected {
+		return false
+	}
+	if grace != app.cfg.CloseGraceMS {
 		app.cfg.CloseGraceMS = grace
 		markAutoSaveDirty()
 	}
-	invalidateDashboard(hwnd)
+	return true
+}
+
+func showCloseGraceError(hwnd uintptr) {
+	message(hwnd, fmt.Sprintf("关闭等待只接受 0–%d 的整数（毫秒）。上次有效设置未更改。", config.MaxCloseGraceMS), appName)
 }
 
 func invalidateDashboard(hwnd uintptr) {
@@ -89,8 +137,8 @@ func paintDashboard(hwnd, hdc uintptr) {
 	fillRounded(hdc, rect{18, 62, w - 18, 158}, app.panelBrush, 16)
 	label(hdc, app.font, rect{34, 117, 175, 145}, "设置  ·  关闭等待", textColor, 0)
 	hint, hintColor := fmt.Sprintf("毫秒   ·   0 = 立即强制关闭   ·   默认 %d", config.DefaultCloseGraceMS), mutedColor
-	if _, ok := parseCloseGrace(getText(app.graceInput)); !ok {
-		hint, hintColor = fmt.Sprintf("请输入 0–%d 的整数", config.MaxCloseGraceMS), errorColor
+	if _, ok := parseCloseGrace(getText(app.graceInput)); !ok || app.graceRejected {
+		hint, hintColor = fmt.Sprintf("仅接受 0–%d 的整数；请重新输入", config.MaxCloseGraceMS), errorColor
 	}
 	label(hdc, app.font, rect{254, 116, w - 32, 146}, hint, hintColor, 0)
 

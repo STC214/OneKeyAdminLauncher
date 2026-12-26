@@ -76,11 +76,12 @@ const (
 	WM_SETREDRAW       = 0x000B
 	WM_SETICON         = 0x0080
 
-	BM_GETCHECK = 0x00F0
-	BM_SETCHECK = 0x00F1
-	BST_CHECKED = 1
-	BN_CLICKED  = 0
-	EN_CHANGE   = 0x0300
+	BM_GETCHECK  = 0x00F0
+	BM_SETCHECK  = 0x00F1
+	BST_CHECKED  = 1
+	BN_CLICKED   = 0
+	EN_CHANGE    = 0x0300
+	EN_KILLFOCUS = 0x0200
 
 	OFN_PATHMUSTEXIST = 0x00000800
 	OFN_FILEMUSTEXIST = 0x00001000
@@ -397,6 +398,9 @@ type appState struct {
 	startButton      uintptr
 	stopButton       uintptr
 	graceInput       uintptr
+	graceDraft       string
+	graceRejected    bool
+	graceRewriting   bool
 }
 
 type operationResult struct {
@@ -694,8 +698,11 @@ func createToolbar(hwnd uintptr) {
 	button(hwnd, "全选", 380, y, 65, 34, ID_ALL)
 	button(hwnd, "全不选", 454, y, 79, 34, ID_NONE)
 	button(hwnd, "保存配置", 542, y, 94, 34, ID_SAVE)
+	// Keyboard input is numeric only. EN_CHANGE still validates paste and
+	// programmatic edits, and normalizes negative magnitudes.
 	const esNumber = 0x2000
-	app.graceInput = control(hwnd, "EDIT", strconv.Itoa(app.cfg.CloseGraceMS), WS_CHILD|WS_VISIBLE|WS_BORDER|WS_TABSTOP|esNumber, 185, 120, 61, 23, idCloseGrace)
+	app.graceDraft = strconv.Itoa(app.cfg.CloseGraceMS)
+	app.graceInput = control(hwnd, "EDIT", app.graceDraft, WS_CHILD|WS_VISIBLE|WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL|esNumber, 185, 120, 61, 23, idCloseGrace)
 }
 
 func rebuildRows(hwnd uintptr) {
@@ -875,8 +882,8 @@ func drawCustomScrollBar(hwnd uintptr, hdc uintptr) {
 	if !ok {
 		return
 	}
-	trackBrush := createSolidBrush(rgb(24, 28, 34))
-	thumbBrush := createSolidBrush(rgb(96, 110, 132))
+	trackBrush := createSolidBrush(scrollTrackColor)
+	thumbBrush := createSolidBrush(scrollThumbColor)
 	defer procDeleteObject.Call(trackBrush)
 	defer procDeleteObject.Call(thumbBrush)
 	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&track)), trackBrush)
@@ -1099,12 +1106,9 @@ func handleCommand(hwnd uintptr, id uint16, code uint16, lparam uintptr) {
 		if code != BN_CLICKED || app.batchAction != 0 || app.closeAfterBatch {
 			return
 		}
-		if id == ID_STOP {
-			if _, valid := parseCloseGrace(getText(app.graceInput)); !valid {
-				message(hwnd, fmt.Sprintf("关闭等待请输入 0–%d 的整数（毫秒）。", config.MaxCloseGraceMS), appName)
-				return
-			}
-			updateCloseGrace(hwnd)
+		if id == ID_STOP && !applyCloseGrace() {
+			showCloseGraceError(hwnd)
+			return
 		}
 		syncFromUI()
 		markAutoSaveDirty()
@@ -1135,6 +1139,10 @@ func handleCommand(hwnd uintptr, id uint16, code uint16, lparam uintptr) {
 		syncFromUI()
 		markAutoSaveDirty()
 	case ID_SAVE:
+		if !applyCloseGrace() {
+			showCloseGraceError(hwnd)
+			return
+		}
 		syncFromUI()
 		if err := saveConfig(cloneConfig(app.cfg)); err != nil {
 			message(hwnd, "配置保存失败：\n\n"+err.Error(), "程序启动管理器")
@@ -1143,7 +1151,9 @@ func handleCommand(hwnd uintptr, id uint16, code uint16, lparam uintptr) {
 		}
 	case idCloseGrace:
 		if code == EN_CHANGE {
-			updateCloseGrace(hwnd)
+			updateCloseGraceDraft()
+		} else if code == EN_KILLFOCUS {
+			applyCloseGrace()
 		}
 	default:
 		if id >= rowBase {
@@ -1203,6 +1213,8 @@ func handleCommand(hwnd uintptr, id uint16, code uint16, lparam uintptr) {
 }
 
 func saveFromUI() error {
+	// An invalid draft does not overwrite the last valid persisted value.
+	applyCloseGrace()
 	syncFromUI()
 	return saveConfig(cloneConfig(app.cfg))
 }
@@ -1786,24 +1798,16 @@ func processDlgProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 		procFillRect.Call(wparam, uintptr(unsafe.Pointer(&rc)), app.bgBrush)
 		return 1
 	case WM_CTLCOLORSTATIC, WM_CTLCOLORLISTBOX, WM_CTLCOLOREDIT, WM_CTLCOLORBTN:
-		color := rgb(232, 237, 243)
-		back := rgb(18, 20, 24)
-		if lparam == dlg.title {
-			color = rgb(248, 250, 252)
-		}
+		color, back, brush := textColor, windowColor, app.bgBrush
 		if lparam == dlg.subtitle || lparam == dlg.countText {
-			color = rgb(148, 163, 184)
+			color = mutedColor
 		}
 		if msg == WM_CTLCOLORLISTBOX {
-			procSetBkColor.Call(wparam, uintptr(rgb(30, 34, 40)))
-			return app.panelBrush
-		}
-		if msg == WM_CTLCOLORBTN {
-			color = rgb(226, 232, 240)
+			back, brush = inputColor, app.editBrush
 		}
 		procSetTextColor.Call(wparam, uintptr(color))
 		procSetBkColor.Call(wparam, uintptr(back))
-		return app.bgBrush
+		return brush
 	}
 	r, _, _ := procDefWindowProc.Call(hwnd, uintptr(msg), wparam, lparam)
 	return r
@@ -1948,7 +1952,7 @@ func drawOwnerButton(lparam uintptr) bool {
 	const odsDisabled, odsFocus = 0x0004, 0x0010
 	bg, border, ink := buttonColors(int(item.CtlID), item.ItemState&ODS_SELECTED != 0)
 	if item.ItemState&odsDisabled != 0 {
-		bg, border, ink = rgb(25, 37, 55), rgb(53, 71, 96), mutedColor
+		bg, border, ink = disabledFillColor, disabledEdgeColor, mutedColor
 	}
 	cornerBrush := app.panelBrush
 	if item.CtlID == 302 || item.CtlID == 303 {
@@ -1974,18 +1978,21 @@ func drawOwnerButton(lparam uintptr) bool {
 }
 
 func buttonColors(id int, pressed bool) (bg, border, ink uint32) {
-	bg, border, ink = rgb(31, 44, 64), rgb(57, 79, 109), textColor
+	bg, border, ink = rgb(38, 57, 82), rgb(78, 103, 136), textColor
+	active := rgb(49, 72, 103)
 	switch {
 	case id == ID_START || id == 302:
-		bg, border, ink = rgb(39, 89, 169), rgb(102, 160, 242), rgb(255, 255, 255)
+		bg, border = rgb(36, 84, 152), rgb(105, 155, 221)
+		active = rgb(29, 66, 125)
 	case id == ID_STOP:
-		bg, border, ink = rgb(119, 49, 67), rgb(197, 104, 124), rgb(255, 230, 233)
+		bg, border = rgb(117, 56, 77), rgb(184, 111, 135)
+		active = rgb(94, 43, 63)
 	case id >= rowBase && (id-rowBase)%rowStep == 6:
-		bg, border, ink = rgb(55, 35, 52), rgb(101, 61, 81), errorColor
+		bg, border, ink = rgb(57, 42, 61), rgb(122, 84, 112), errorColor
+		active = rgb(82, 53, 72)
 	}
 	if pressed {
-		bg, border = border, accentColor
-		ink = windowColor
+		bg, border = active, accentColor
 	}
 	return
 }
@@ -2095,7 +2102,7 @@ func applyDarkTitleBar(hwnd uintptr) {
 	procDwmSetWindowAttr.Call(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark))
 
 	caption := windowColor
-	text := rgb(248, 250, 252)
+	text := textColor
 	procDwmSetWindowAttr.Call(hwnd, DWMWA_CAPTION_COLOR, uintptr(unsafe.Pointer(&caption)), unsafe.Sizeof(caption))
 	procDwmSetWindowAttr.Call(hwnd, DWMWA_TEXT_COLOR, uintptr(unsafe.Pointer(&text)), unsafe.Sizeof(text))
 }

@@ -3,6 +3,7 @@ package winui
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -225,12 +226,56 @@ func TestCloseGraceInputBoundaries(t *testing.T) {
 		ok    bool
 	}{
 		{"0", 0, true}, {"700", 700, true}, {" 10000 ", 10000, true},
-		{"", 0, false}, {"-1", -1, false}, {"10001", 10001, false}, {"1.5", 0, false},
+		{"-1", 1, true}, {"-0", 0, true}, {" −120 ", 120, true}, {"-10000", 10000, true},
+		{"", 0, false}, {"-", 0, false}, {"+0", 0, false}, {"--1", 0, false},
+		{"10001", 0, false}, {"-10001", 0, false}, {"-99999999999999999999", 0, false},
+		{"1.5", 0, false}, {"-1.5", 0, false}, {"abc", 0, false}, {"10x", 0, false},
 	} {
-		if value, ok := parseCloseGrace(tc.input); value != tc.want || ok != tc.ok {
+		if value, ok := parseCloseGrace(tc.input); ok != tc.ok || ok && value != tc.want {
 			t.Errorf("parseCloseGrace(%q) = %d, %t", tc.input, value, ok)
 		}
 	}
+}
+
+func TestDashboardColorContrast(t *testing.T) {
+	luminance := func(c uint32) float64 {
+		l := 0.0
+		for i, weight := range []float64{0.2126, 0.7152, 0.0722} {
+			v := float64(byte(c>>(8*i))) / 255
+			if v <= 0.04045 {
+				v /= 12.92
+			} else {
+				v = math.Pow((v+0.055)/1.055, 2.4)
+			}
+			l += v * weight
+		}
+		return l
+	}
+	check := func(name string, fg, bg uint32, target float64) {
+		t.Helper()
+		a, b := luminance(fg), luminance(bg)
+		ratio := (max(a, b) + 0.05) / (min(a, b) + 0.05)
+		if ratio < target {
+			t.Errorf("%s contrast = %.2f:1, want at least %.1f:1", name, ratio, target)
+		}
+	}
+	for _, pair := range []struct {
+		name   string
+		fg, bg uint32
+	}{
+		{"window text", textColor, windowColor}, {"subheading", mutedColor, windowColor},
+		{"listbox text", textColor, inputColor}, {"running status", aliveColor, inputColor},
+		{"settings error", errorColor, cardColor}, {"disabled action", mutedColor, disabledFillColor},
+	} {
+		check(pair.name, pair.fg, pair.bg, 4.5)
+	}
+	for _, id := range []int{ID_START, ID_STOP, ID_ADD, ID_ALL, ID_NONE, ID_SAVE, 302, 303, rowBase + 3, rowBase + 5, rowBase + 6} {
+		for _, pressed := range []bool{false, true} {
+			bg, _, ink := buttonColors(id, pressed)
+			check(fmt.Sprintf("action %d pressed=%t", id, pressed), ink, bg, 4.5)
+		}
+	}
+	check("scrollbar thumb", scrollThumbColor, scrollTrackColor, 3)
 }
 
 func TestProcessDialogDestroyMarksDone(t *testing.T) {
