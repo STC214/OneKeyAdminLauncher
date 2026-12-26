@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -22,6 +23,7 @@ const (
 	WS_CHILD            = 0x40000000
 	WS_TABSTOP          = 0x00010000
 	WS_BORDER           = 0x00800000
+	WS_CLIPCHILDREN     = 0x02000000
 	WS_CAPTION          = 0x00C00000
 	WS_SYSMENU          = 0x00080000
 	WS_VSCROLL          = 0x00200000
@@ -64,6 +66,7 @@ const (
 	WM_LBUTTONUP       = 0x0202
 	WM_MOUSEWHEEL      = 0x020A
 	WM_CAPTURECHANGED  = 0x0215
+	WM_EXITSIZEMOVE    = 0x0232
 	WM_LBUTTONDBLCLK   = 0x0203
 	WM_RBUTTONUP       = 0x0205
 	WM_APP             = 0x8000
@@ -162,9 +165,8 @@ const (
 
 	rowBase           = 1000
 	rowStep           = 10
-	rowStartY         = 108
-	rowHeight         = 58
-	rowBottomPadding  = 20
+	rowStartY         = 194
+	rowHeight         = 56
 	modernMinWidth    = 880
 	scrollbarWidth    = 8
 	scrollbarMargin   = 10
@@ -358,6 +360,7 @@ type rowControls struct {
 type appState struct {
 	hwnd             uintptr
 	font             uintptr
+	titleFont        uintptr
 	icon             uintptr
 	bgBrush          uintptr
 	editBrush        uintptr
@@ -372,6 +375,7 @@ type appState struct {
 
 	statusMu         sync.Mutex
 	statusBusy       bool
+	statusPending    bool
 	runningSnapshot  map[string]bool
 	updatingUI       bool
 	autoSaveDirty    bool
@@ -388,6 +392,11 @@ type appState struct {
 	operationResults []operationResult
 	launchBatches    int
 	launchFailures   []string
+	batchAction      uint16 // UI thread only.
+	closeAfterBatch  bool
+	startButton      uintptr
+	stopButton       uintptr
+	graceInput       uintptr
 }
 
 type operationResult struct {
@@ -411,6 +420,7 @@ func Run() int {
 	}
 	app = &appState{cfg: cfg, saveQueue: make(chan saveRequest, 8)}
 	go runSaveWorker(app.saveQueue)
+	defer close(app.saveQueue)
 	if app.cfg.Window.W == 0 {
 		app.cfg.Window = config.DefaultWindow()
 	}
@@ -452,7 +462,7 @@ func runWindow() int {
 	if !isWindowRectVisible(x, y, win.W, win.H) {
 		x, y = 100, 100
 	}
-	hwnd, err := createWindowChecked(0, className, utf16Ptr(appWindowTitle()), WS_OVERLAPPEDWINDOW, x, y, win.W, win.H, 0, 0, hinst, 0)
+	hwnd, err := createWindowChecked(0, className, utf16Ptr(appWindowTitle()), WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN, x, y, win.W, win.H, 0, 0, hinst, 0)
 	if err != nil {
 		message(0, "创建主窗口失败：\n\n"+err.Error(), "程序启动管理器")
 		return 1
@@ -488,10 +498,11 @@ func wndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 	switch msg {
 	case WM_CREATE:
 		app.hwnd = hwnd
-		app.bgBrush = createSolidBrush(rgb(18, 20, 24))
-		app.editBrush = createSolidBrush(rgb(30, 34, 40))
-		app.panelBrush = createSolidBrush(rgb(38, 43, 52))
-		app.font = createFont("Segoe UI", 15)
+		app.bgBrush = createSolidBrush(windowColor)
+		app.editBrush = createSolidBrush(inputColor)
+		app.panelBrush = createSolidBrush(cardColor)
+		app.font = createFont("Segoe UI", 16)
+		app.titleFont = createFontWeight("Segoe UI", 23, 600)
 		app.icon = loadAppIcon(getModuleHandle())
 		procSendMessage.Call(hwnd, WM_SETICON, ICON_BIG, app.icon)
 		procSendMessage.Call(hwnd, WM_SETICON, ICON_SMALL, app.icon)
@@ -525,6 +536,7 @@ func wndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 	case WM_PAINT:
 		var ps paintStruct
 		hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		paintDashboard(hwnd, hdc)
 		drawCustomScrollBar(hwnd, hdc)
 		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		return 0
@@ -562,6 +574,17 @@ func wndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 		return 0
 	case WM_STATUS_READY:
 		applyStatusSnapshot()
+		app.statusMu.Lock()
+		again := app.statusPending
+		app.statusPending = false
+		app.statusMu.Unlock()
+		if again {
+			requestStatusRefresh()
+		}
+		return 0
+	case WM_EXITSIZEMOVE:
+		syncFromUI()
+		markAutoSaveDirty()
 		return 0
 	case WM_AUTOSAVE_ERR:
 		app.mu.Lock()
@@ -572,7 +595,17 @@ func wndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 		}
 		return 0
 	case WM_OPERATION_DONE:
+		app.batchAction = 0
+		setTextIfChanged(app.startButton, "一键开启")
+		setTextIfChanged(app.stopButton, "一键关闭")
+		procEnableWindow.Call(app.startButton, 1)
+		procEnableWindow.Call(app.stopButton, 1)
+		requestStatusRefresh()
 		showNextOperationResult(hwnd)
+		if app.closeAfterBatch {
+			app.closeAfterBatch = false
+			procPostMessage.Call(hwnd, WM_CLOSE, 0, 0)
+		}
 		return 0
 	case WM_COMMAND:
 		if app != nil && app.updatingUI {
@@ -599,27 +632,27 @@ func wndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 		procFillRect.Call(wparam, uintptr(unsafe.Pointer(&rc)), app.bgBrush)
 		return 1
 	case WM_CTLCOLORSTATIC, WM_CTLCOLORLISTBOX, WM_CTLCOLOREDIT, WM_CTLCOLORBTN:
-		color := rgb(232, 237, 243)
-		back := rgb(30, 34, 40)
-		if isStatusControl(lparam) {
+		color, back, brush := textColor, inputColor, app.editBrush
+		status := isStatusControl(lparam)
+		if status {
 			txt := getText(lparam)
 			if txt != "" && txt != "未运行" && txt != "未绑定" {
-				color = rgb(86, 225, 128)
+				color = aliveColor
 			} else {
-				color = rgb(148, 163, 184)
+				color = mutedColor
 			}
 		}
-		if msg == WM_CTLCOLORBTN {
-			color = rgb(226, 232, 240)
-			back = rgb(30, 34, 40)
+		if msg == WM_CTLCOLORBTN || msg == WM_CTLCOLORSTATIC && !status {
+			back, brush = cardColor, app.panelBrush
 		}
 		procSetTextColor.Call(wparam, uintptr(color))
 		procSetBkColor.Call(wparam, uintptr(back))
-		if msg == WM_CTLCOLORBTN {
-			return app.editBrush
-		}
-		return app.editBrush
+		return brush
 	case WM_CLOSE:
+		if app.batchAction != 0 {
+			app.closeAfterBatch = true
+			return 0
+		}
 		if !confirmClose(hwnd) {
 			return 0
 		}
@@ -643,6 +676,9 @@ func wndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 		if app.font != 0 {
 			procDeleteObject.Call(app.font)
 		}
+		if app.titleFont != 0 {
+			procDeleteObject.Call(app.titleFont)
+		}
 		procPostQuitMessage.Call(0)
 		return 0
 	}
@@ -651,13 +687,15 @@ func wndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 }
 
 func createToolbar(hwnd uintptr) {
-	y := int32(46)
-	button(hwnd, "一键开启", 18, y, 92, 32, ID_START)
-	button(hwnd, "一键关闭", 122, y, 92, 32, ID_STOP)
-	button(hwnd, "添加程序", 226, y, 92, 32, ID_ADD)
-	button(hwnd, "全选", 330, y, 60, 32, ID_ALL)
-	button(hwnd, "全不选", 402, y, 76, 32, ID_NONE)
-	button(hwnd, "保存配置", 490, y, 92, 32, ID_SAVE)
+	y := int32(73)
+	app.startButton = button(hwnd, "一键开启", 32, y, 105, 34, ID_START)
+	app.stopButton = button(hwnd, "一键关闭", 146, y, 105, 34, ID_STOP)
+	button(hwnd, "添加程序", 266, y, 104, 34, ID_ADD)
+	button(hwnd, "全选", 380, y, 65, 34, ID_ALL)
+	button(hwnd, "全不选", 454, y, 79, 34, ID_NONE)
+	button(hwnd, "保存配置", 542, y, 94, 34, ID_SAVE)
+	const esNumber = 0x2000
+	app.graceInput = control(hwnd, "EDIT", strconv.Itoa(app.cfg.CloseGraceMS), WS_CHILD|WS_VISIBLE|WS_BORDER|WS_TABSTOP|esNumber, 185, 120, 61, 23, idCloseGrace)
 }
 
 func rebuildRows(hwnd uintptr) {
@@ -675,6 +713,7 @@ func layout(hwnd uintptr, erase bool) {
 	var rc rect
 	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
 	width := rc.Right - rc.Left
+	c := columnsFor(width)
 	clampScroll(hwnd, rc.Bottom-rc.Top)
 	ensureRowPool(hwnd, visibleRowCapacity(rc.Bottom-rc.Top))
 	first := firstVisibleIndex()
@@ -688,38 +727,24 @@ func layout(hwnd uintptr, erase bool) {
 		}
 		bindRow(r, idx)
 		y := int32(rowStartY+idx*rowHeight) - app.scrollY
-		visible := y >= rowStartY && y < rc.Bottom
-		rowY := y + 2
-		move(r.check, 18, rowY+9, 18, 18)
-		right := width - 32
-		removeW := int32(52)
-		selectW := int32(96)
-		statusW := int32(154)
-		uwpW := int32(58)
-		browseW := int32(82)
-		gap := int32(8)
-		xRemove := right - removeW
-		xSelect := xRemove - gap - selectW
-		xStatus := xSelect - gap - statusW
-		xUWP := xStatus - gap - uwpW
-		xBrowse := xUWP - gap - browseW
-		pathX := int32(44)
-		pathW := xBrowse - gap - pathX
-		if pathW < 280 {
-			pathW = 280
-		}
-		move(r.path, pathX, rowY, pathW, 32)
-		move(r.browse, xBrowse, rowY, browseW, 32)
-		move(r.uwp, xUWP, rowY+9, 18, 18)
-		move(r.uwpLabel, xUWP+22, rowY+6, uwpW-22, 22)
-		move(r.status, xStatus, rowY, statusW, 32)
-		move(r.selectProcess, xSelect, rowY, selectW, 32)
-		move(r.remove, xRemove, rowY, removeW, 32)
+		visible := y >= rowStartY && y+rowHeight <= rc.Bottom
+		rowY := y + 10
+		move(r.check, c.check, rowY+7, 18, 18)
+		move(r.path, c.path, rowY+3, max(0, c.browse-c.path-9), 25)
+		move(r.browse, c.browse, rowY, 77, 30)
+		move(r.uwp, c.uwp, rowY+7, 18, 18)
+		move(r.uwpLabel, c.uwp+20, rowY+6, 46, 22)
+		move(r.status, c.status, rowY+3, 150, 25)
+		move(r.selectProcess, c.selectProc, rowY, 74, 30)
+		move(r.remove, c.remove, rowY, 35, 30)
 		setRowVisible(r, visible)
 	}
 	updateScrollBar(hwnd, rc.Bottom-rc.Top, erase)
 	if erase {
 		redraw(hwnd, true)
+	} else {
+		dirty := rect{Top: rowStartY, Right: rc.Right, Bottom: rc.Bottom}
+		procInvalidateRect.Call(hwnd, uintptr(unsafe.Pointer(&dirty)), 0)
 	}
 }
 
@@ -734,7 +759,7 @@ func ensureRowPool(hwnd uintptr, count int) {
 			uwp:           checkbox(hwnd, 0, 0, 18, 18, id+7),
 			uwpLabel:      staticText(hwnd, "UWP", 0, 0, 34, 22, 0),
 			status:        edit(hwnd, "", 0, 0, 158, 30, id+4, true),
-			selectProcess: button(hwnd, "选择进程", 0, 0, 86, 30, id+5),
+			selectProcess: button(hwnd, "绑定进程", 0, 0, 86, 30, id+5),
 			remove:        button(hwnd, "×", 0, 0, 72, 30, id+6),
 			index:         -1,
 			visible:       true,
@@ -803,7 +828,7 @@ func setScroll(hwnd uintptr, pos int32) {
 	var rc rect
 	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
 	listH := listViewportHeight(rc.Bottom - rc.Top)
-	max := snapScroll(maxScroll(listH))
+	max := maxScroll(listH)
 	if pos < 0 {
 		pos = 0
 	}
@@ -823,11 +848,11 @@ func setScroll(hwnd uintptr, pos int32) {
 func scrollToBottom(hwnd uintptr) {
 	var rc rect
 	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
-	app.scrollY = snapScroll(maxScroll(listViewportHeight(rc.Bottom - rc.Top)))
+	app.scrollY = maxScroll(listViewportHeight(rc.Bottom - rc.Top))
 }
 
 func clampScroll(hwnd uintptr, clientH int32) {
-	max := snapScroll(maxScroll(listViewportHeight(clientH)))
+	max := maxScroll(listViewportHeight(clientH))
 	if app.scrollY > max {
 		app.scrollY = max
 	}
@@ -912,7 +937,7 @@ func handleCustomScrollDrag(hwnd uintptr, lparam uintptr) {
 		thumbTop = maxTop
 	}
 	max := maxScroll(listViewportHeight(currentClientHeight(hwnd)))
-	setScroll(hwnd, (thumbTop-track.Top)*max/trackTravel)
+	setScroll(hwnd, int32(int64(thumbTop-track.Top)*int64(max)/int64(trackTravel)))
 }
 
 func customScrollRects(hwnd uintptr) (rect, rect, bool) {
@@ -934,7 +959,7 @@ func customScrollRects(hwnd uintptr) (rect, rect, bool) {
 		return rect{}, rect{}, false
 	}
 	trackH := track.Bottom - track.Top
-	thumbH := trackH * listH / contentHeight()
+	thumbH := int32(int64(trackH) * int64(listH) / int64(contentHeight()))
 	if thumbH < scrollbarMinThumb {
 		thumbH = scrollbarMinThumb
 	}
@@ -944,7 +969,7 @@ func customScrollRects(hwnd uintptr) (rect, rect, bool) {
 	travel := trackH - thumbH
 	thumbTop := track.Top
 	if travel > 0 {
-		thumbTop += app.scrollY * travel / max
+		thumbTop += int32(int64(app.scrollY) * int64(travel) / int64(max))
 	}
 	thumb := rect{
 		Left:   track.Left,
@@ -980,18 +1005,14 @@ func scrollPage(clientH int32) int32 {
 }
 
 func maxScroll(clientH int32) int32 {
-	max := contentHeight() - clientH
-	if max < 0 {
-		return 0
-	}
-	return max
+	return max(0, contentHeight()-snapScroll(clientH))
 }
 
 func contentHeight() int32 {
 	if len(app.cfg.Programs) == 0 {
 		return 0
 	}
-	return int32(len(app.cfg.Programs)*rowHeight + rowBottomPadding)
+	return int32(len(app.cfg.Programs) * rowHeight)
 }
 
 func listViewportHeight(clientH int32) int32 {
@@ -1074,16 +1095,29 @@ func setRowVisible(r *rowControls, visible bool) {
 func handleCommand(hwnd uintptr, id uint16, code uint16, lparam uintptr) {
 	needsRefresh := false
 	switch id {
-	case ID_START:
+	case ID_START, ID_STOP:
+		if code != BN_CLICKED || app.batchAction != 0 || app.closeAfterBatch {
+			return
+		}
+		if id == ID_STOP {
+			if _, valid := parseCloseGrace(getText(app.graceInput)); !valid {
+				message(hwnd, fmt.Sprintf("关闭等待请输入 0–%d 的整数（毫秒）。", config.MaxCloseGraceMS), appName)
+				return
+			}
+			updateCloseGrace(hwnd)
+		}
 		syncFromUI()
 		markAutoSaveDirty()
-		launchProgramsAsync(hwnd, cloneConfig(app.cfg).Programs)
-		needsRefresh = true
-	case ID_STOP:
-		syncFromUI()
-		markAutoSaveDirty()
-		closeProgramsAsync(hwnd, cloneConfig(app.cfg).Programs)
-		needsRefresh = true
+		app.batchAction = id
+		if id == ID_START {
+			setText(app.startButton, "正在启动…")
+			launchProgramsAsync(hwnd, cloneConfig(app.cfg).Programs)
+		} else {
+			setText(app.stopButton, "正在关闭…")
+			closeProgramsAsync(hwnd, cloneConfig(app.cfg).Programs, time.Duration(app.cfg.CloseGraceMS)*time.Millisecond)
+		}
+		procEnableWindow.Call(app.startButton, 0)
+		procEnableWindow.Call(app.stopButton, 0)
 	case ID_ADD:
 		syncFromUI()
 		app.cfg.Programs = append(app.cfg.Programs, config.ProgramItem{Enabled: true})
@@ -1106,6 +1140,10 @@ func handleCommand(hwnd uintptr, id uint16, code uint16, lparam uintptr) {
 			message(hwnd, "配置保存失败：\n\n"+err.Error(), "程序启动管理器")
 		} else {
 			message(hwnd, "配置已保存。", "程序启动管理器")
+		}
+	case idCloseGrace:
+		if code == EN_CHANGE {
+			updateCloseGrace(hwnd)
 		}
 	default:
 		if id >= rowBase {
@@ -1161,6 +1199,7 @@ func handleCommand(hwnd uintptr, id uint16, code uint16, lparam uintptr) {
 	if needsRefresh {
 		requestStatusRefresh()
 	}
+	invalidateDashboard(hwnd)
 }
 
 func saveFromUI() error {
@@ -1272,15 +1311,17 @@ func launchProgramsAsync(hwnd uintptr, items []config.ProgramItem) {
 	go func() {
 		failures := launchEnabledPrograms(items, process.Launch)
 		failures, completed := app.finishLaunchBatch(failures)
-		if !completed || len(failures) == 0 {
+		if !completed {
 			return
 		}
-		app.queueOperationResult("以下程序启动失败：", failures)
+		if len(failures) != 0 {
+			app.queueOperationResult("以下程序启动失败：", failures)
+		}
 		procPostMessage.Call(hwnd, WM_OPERATION_DONE, 0, 0)
 	}()
 }
 
-const maxConcurrentLaunches = 6
+const maxConcurrentLaunches = 10
 
 var launchSlots = make(chan struct{}, maxConcurrentLaunches)
 
@@ -1327,17 +1368,16 @@ func launchEnabledPrograms(items []config.ProgramItem, launch func(string, bool)
 	return failures
 }
 
-func closeProgramsAsync(hwnd uintptr, items []config.ProgramItem) {
+func closeProgramsAsync(hwnd uintptr, items []config.ProgramItem, grace time.Duration) {
 	names := uniqueEnabledProcessNames(items)
 	go func() {
 		var failures []string
-		if err := process.CloseByNames(names); err != nil {
+		if err := process.CloseByNamesWithGrace(names, grace); err != nil {
 			failures = append(failures, err.Error())
 		}
-		if len(failures) == 0 {
-			return
+		if len(failures) != 0 {
+			app.queueOperationResult("以下程序关闭失败：", failures)
 		}
-		app.queueOperationResult("以下程序关闭失败：", failures)
 		procPostMessage.Call(hwnd, WM_OPERATION_DONE, 0, 0)
 	}()
 }
@@ -1462,6 +1502,7 @@ func requestStatusRefresh() {
 
 	app.statusMu.Lock()
 	if app.statusBusy {
+		app.statusPending = true
 		app.statusMu.Unlock()
 		return
 	}
@@ -1476,6 +1517,7 @@ func requestStatusRefresh() {
 			app.statusMu.Lock()
 			app.statusBusy = false
 			app.statusMu.Unlock()
+			procPostMessage.Call(hwnd, WM_STATUS_READY, 0, 0)
 			return
 		}
 		for _, p := range procs {
@@ -1484,7 +1526,7 @@ func requestStatusRefresh() {
 		status := configuredProcessStatus(cfg, runningNames)
 
 		app.statusMu.Lock()
-		changed := !sameBoolMap(app.runningSnapshot, status)
+		changed := app.statusPending || !sameBoolMap(app.runningSnapshot, status)
 		app.runningSnapshot = status
 		app.statusBusy = false
 		app.statusMu.Unlock()
@@ -1549,11 +1591,11 @@ func applyStatusSnapshot() {
 }
 
 func effectiveProcess(item config.ProgramItem) string {
-	if item.SelectedProcess != "" {
-		return item.SelectedProcess
+	if name := strings.TrimSpace(item.SelectedProcess); name != "" {
+		return name
 	}
-	if item.ProcessName != "" {
-		return item.ProcessName
+	if name := strings.TrimSpace(item.ProcessName); name != "" {
+		return name
 	}
 	return process.ProcessNameForPath(item.Path)
 }
@@ -1903,87 +1945,49 @@ func drawOwnerButton(lparam uintptr) bool {
 	if item.HDC == 0 || item.HwndItem == 0 {
 		return false
 	}
-	selected := item.ItemState&ODS_SELECTED != 0
-	bg := buttonFillColor(int(item.CtlID), selected)
-	border := buttonBorderColor(int(item.CtlID), selected)
-	bgBrush := createSolidBrush(bg)
-	borderBrush := createSolidBrush(border)
-	defer procDeleteObject.Call(bgBrush)
-	defer procDeleteObject.Call(borderBrush)
-
-	procFillRect.Call(item.HDC, uintptr(unsafe.Pointer(&item.RcItem)), bgBrush)
-	procFrameRect.Call(item.HDC, uintptr(unsafe.Pointer(&item.RcItem)), borderBrush)
-	procSetBkMode.Call(item.HDC, TRANSPARENT)
-	procSetTextColor.Call(item.HDC, uintptr(rgb(255, 255, 255)))
-
-	text := getText(item.HwndItem)
+	const odsDisabled, odsFocus = 0x0004, 0x0010
+	bg, border, ink := buttonColors(int(item.CtlID), item.ItemState&ODS_SELECTED != 0)
+	if item.ItemState&odsDisabled != 0 {
+		bg, border, ink = rgb(25, 37, 55), rgb(53, 71, 96), mutedColor
+	}
+	cornerBrush := app.panelBrush
+	if item.CtlID == 302 || item.CtlID == 303 {
+		cornerBrush = app.bgBrush
+	}
+	procFillRect.Call(item.HDC, uintptr(unsafe.Pointer(&item.RcItem)), cornerBrush)
+	br, edge := createSolidBrush(bg), createSolidBrush(border)
+	defer procDeleteObject.Call(br)
+	defer procDeleteObject.Call(edge)
+	fillRounded(item.HDC, item.RcItem, edge, 12)
 	textRect := item.RcItem
-	textRect.Left += 4
-	textRect.Right -= 4
-	procDrawText.Call(item.HDC, uintptr(unsafe.Pointer(utf16Ptr(text))), ^uintptr(0), uintptr(unsafe.Pointer(&textRect)), DT_CENTER|DT_VCENTER|DT_SINGLELINE)
+	textRect.Left++
+	textRect.Right--
+	textRect.Top++
+	textRect.Bottom--
+	fillRounded(item.HDC, textRect, br, 10)
+	label(item.HDC, app.font, textRect, getText(item.HwndItem), ink, DT_CENTER)
+	if item.ItemState&odsFocus != 0 && item.ItemState&odsDisabled == 0 {
+		focus := rect{textRect.Left + 4, textRect.Top + 3, textRect.Right - 4, textRect.Bottom - 3}
+		procDrawFocus.Call(item.HDC, uintptr(unsafe.Pointer(&focus)))
+	}
 	return true
 }
 
-func buttonFillColor(id int, selected bool) uint32 {
-	r, g, b := buttonRGB(id)
-	if selected {
-		r = shadeByte(r, -24)
-		g = shadeByte(g, -24)
-		b = shadeByte(b, -24)
-	}
-	return rgb(r, g, b)
-}
-
-func buttonBorderColor(id int, selected bool) uint32 {
-	r, g, b := buttonRGB(id)
-	if selected {
-		return rgb(shadeByte(r, 18), shadeByte(g, 18), shadeByte(b, 18))
-	}
-	return rgb(shadeByte(r, 38), shadeByte(g, 38), shadeByte(b, 38))
-}
-
-func buttonRGB(id int) (byte, byte, byte) {
-	part := 0
-	if id >= rowBase {
-		part = (id - rowBase) % rowStep
-	}
+func buttonColors(id int, pressed bool) (bg, border, ink uint32) {
+	bg, border, ink = rgb(31, 44, 64), rgb(57, 79, 109), textColor
 	switch {
-	case id == ID_START:
-		return 37, 156, 105
+	case id == ID_START || id == 302:
+		bg, border, ink = rgb(39, 89, 169), rgb(102, 160, 242), rgb(255, 255, 255)
 	case id == ID_STOP:
-		return 220, 80, 92
-	case id == ID_ADD:
-		return 64, 126, 231
-	case id == ID_ALL:
-		return 20, 184, 166
-	case id == ID_NONE:
-		return 234, 151, 54
-	case id == ID_SAVE:
-		return 139, 92, 246
-	case id == 302:
-		return 59, 130, 246
-	case id == 303:
-		return 100, 116, 139
-	case part == 3:
-		return 56, 189, 248
-	case part == 5:
-		return 45, 212, 191
-	case part == 6:
-		return 244, 89, 114
-	default:
-		return 71, 85, 105
+		bg, border, ink = rgb(119, 49, 67), rgb(197, 104, 124), rgb(255, 230, 233)
+	case id >= rowBase && (id-rowBase)%rowStep == 6:
+		bg, border, ink = rgb(55, 35, 52), rgb(101, 61, 81), errorColor
 	}
-}
-
-func shadeByte(v byte, delta int) byte {
-	n := int(v) + delta
-	if n < 0 {
-		return 0
+	if pressed {
+		bg, border = border, accentColor
+		ink = windowColor
 	}
-	if n > 255 {
-		return 255
-	}
-	return byte(n)
+	return
 }
 
 func redraw(hwnd uintptr, erase bool) {
@@ -2090,7 +2094,7 @@ func applyDarkTitleBar(hwnd uintptr) {
 	procDwmSetWindowAttr.Call(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark))
 	procDwmSetWindowAttr.Call(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark))
 
-	caption := rgb(18, 20, 24)
+	caption := windowColor
 	text := rgb(248, 250, 252)
 	procDwmSetWindowAttr.Call(hwnd, DWMWA_CAPTION_COLOR, uintptr(unsafe.Pointer(&caption)), unsafe.Sizeof(caption))
 	procDwmSetWindowAttr.Call(hwnd, DWMWA_TEXT_COLOR, uintptr(unsafe.Pointer(&text)), unsafe.Sizeof(text))

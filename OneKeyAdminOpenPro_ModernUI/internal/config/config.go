@@ -27,16 +27,22 @@ type WindowState struct {
 }
 
 type File struct {
-	Programs []ProgramItem `json:"programs"`
-	Window   WindowState   `json:"window"`
+	Programs     []ProgramItem `json:"programs"`
+	Window       WindowState   `json:"window"`
+	CloseGraceMS int           `json:"close_grace_ms"`
 }
+
+const (
+	DefaultCloseGraceMS = 700
+	MaxCloseGraceMS     = 10000
+)
 
 func DefaultWindow() WindowState {
 	return WindowState{X: -1, Y: -1, W: 800, H: 594}
 }
 
 func DefaultFile() File {
-	return File{Programs: []ProgramItem{}, Window: DefaultWindow()}
+	return File{Programs: []ProgramItem{}, Window: DefaultWindow(), CloseGraceMS: DefaultCloseGraceMS}
 }
 
 func ConfigPath() (string, error) {
@@ -106,6 +112,9 @@ func Save(cfg File) error {
 }
 
 func saveToPath(path string, cfg File) error {
+	if err := validateCloseGrace(cfg.CloseGraceMS); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -152,8 +161,11 @@ func readAny(path string) (File, error) {
 		return DefaultFile(), err
 	}
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
-	var cfg File
+	cfg := File{CloseGraceMS: DefaultCloseGraceMS}
 	if err := json.Unmarshal(data, &cfg); err == nil && (cfg.Programs != nil || cfg.Window != (WindowState{})) {
+		if err := validateCloseGrace(cfg.CloseGraceMS); err != nil {
+			return DefaultFile(), err
+		}
 		if cfg.Window.W == 0 || cfg.Window.H == 0 {
 			cfg.Window = DefaultWindow()
 		}
@@ -167,7 +179,17 @@ func readAny(path string) (File, error) {
 	if err := json.Unmarshal(data, &legacy); err != nil {
 		return DefaultFile(), err
 	}
-	return File{Programs: legacy, Window: DefaultWindow()}, nil
+	if legacy == nil {
+		return DefaultFile(), errors.New("配置必须是对象或程序列表")
+	}
+	return File{Programs: legacy, Window: DefaultWindow(), CloseGraceMS: DefaultCloseGraceMS}, nil
+}
+
+func validateCloseGrace(ms int) error {
+	if ms < 0 || ms > MaxCloseGraceMS {
+		return fmt.Errorf("关闭等待必须在 0 到 %d 毫秒之间", MaxCloseGraceMS)
+	}
+	return nil
 }
 
 func appRoot() (string, error) {

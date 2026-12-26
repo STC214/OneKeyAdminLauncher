@@ -191,6 +191,48 @@ func TestLaunchEnabledProgramsLimitsConcurrencyAcrossOverlappingBatches(t *testi
 	}
 }
 
+func BenchmarkLaunchBatchDispatch(b *testing.B) {
+	items := make([]config.ProgramItem, 18)
+	for i := range items {
+		items[i].Enabled = true
+	}
+	for range b.N {
+		launchEnabledPrograms(items, func(string, bool) error {
+			time.Sleep(40 * time.Millisecond)
+			return nil
+		})
+	}
+}
+
+func TestScrollReachesLastFullRow(t *testing.T) {
+	previous := app
+	t.Cleanup(func() { app = previous })
+	app = &appState{cfg: config.File{Programs: make([]config.ProgramItem, 4)}}
+	for _, rows := range []int32{1, 2, 3, 4} {
+		for _, remainder := range []int32{0, 5, rowHeight - 1} {
+			height := rows*rowHeight + remainder
+			if got, want := maxScroll(height), (4-rows)*rowHeight; got != want {
+				t.Errorf("maxScroll(%d) = %d, want %d", height, got, want)
+			}
+		}
+	}
+}
+
+func TestCloseGraceInputBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  int
+		ok    bool
+	}{
+		{"0", 0, true}, {"700", 700, true}, {" 10000 ", 10000, true},
+		{"", 0, false}, {"-1", -1, false}, {"10001", 10001, false}, {"1.5", 0, false},
+	} {
+		if value, ok := parseCloseGrace(tc.input); value != tc.want || ok != tc.ok {
+			t.Errorf("parseCloseGrace(%q) = %d, %t", tc.input, value, ok)
+		}
+	}
+}
+
 func TestProcessDialogDestroyMarksDone(t *testing.T) {
 	previous := dlg
 	t.Cleanup(func() { dlg = previous })

@@ -1,3 +1,5 @@
+param([datetime]$BuildTime = (Get-Date))
+
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -10,9 +12,8 @@ $generatedRc = Join-Path $cmdDir "app.generated.rc"
 $sharedRoot = Split-Path -Parent $root
 $pngIcon = Join-Path $sharedRoot "ICO.png"
 $icoIcon = Join-Path $sharedRoot "ICO.ico"
-$buildTime = Get-Date
-$displayVersion = $buildTime.ToString("yyyyMMdd_HHmm")
-$numericVersion = "{0},{1},{2},{3}" -f $buildTime.Year, $buildTime.Month, $buildTime.Day, ($buildTime.Hour * 100 + $buildTime.Minute)
+$displayVersion = $BuildTime.ToString("yyyyMMdd_HHmm")
+$numericVersion = "{0},{1},{2},{3}" -f $BuildTime.Year, $BuildTime.Month, $BuildTime.Day, ($BuildTime.Hour * 100 + $BuildTime.Minute)
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
@@ -38,6 +39,7 @@ base.alpha_composite(img, ((base_size - img.width) // 2, (base_size - img.height
 sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
 base.save(dst, format="ICO", sizes=sizes)
 '@ | python -
+        if ($LASTEXITCODE -ne 0) { throw "Icon conversion failed ($LASTEXITCODE)" }
     }
 }
 
@@ -54,6 +56,7 @@ try {
     $rc = $rc -replace 'VALUE "ProductVersion",\s*"[^"]*"', "VALUE `"ProductVersion`", `"$displayVersion`""
     [System.IO.File]::WriteAllText($generatedRc, $rc, [System.Text.UTF8Encoding]::new($false))
     windres --codepage=65001 -O coff -F pe-x86-64 -i app.generated.rc -o app.syso
+    if ($LASTEXITCODE -ne 0) { throw "windres failed ($LASTEXITCODE)" }
 } finally {
     Remove-Item -LiteralPath $generatedRc -Force -ErrorAction SilentlyContinue
     Pop-Location
@@ -61,8 +64,10 @@ try {
 
 Push-Location $root
 try {
-    go test ./...
-    go build -buildvcs=false -ldflags "-H windowsgui -X program-launch-manager/internal/winui.appVersion=$displayVersion" -o $outExe .\cmd\program-launch-manager
+    go test -count=1 ./...
+    if ($LASTEXITCODE -ne 0) { throw "go test failed ($LASTEXITCODE)" }
+    go build -trimpath -buildvcs=false -ldflags "-H windowsgui -X program-launch-manager/internal/winui.appVersion=$displayVersion" -o $outExe .\cmd\program-launch-manager
+    if ($LASTEXITCODE -ne 0) { throw "go build failed ($LASTEXITCODE)" }
 } finally {
     Pop-Location
 }
